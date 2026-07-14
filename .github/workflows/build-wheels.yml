@@ -1,0 +1,134 @@
+# Build pysqlite3 wheels statically linked against a pinned SQLite amalgamation,
+# for the two targets most projects run on: Linux x86_64 (manylinux) and macOS
+# arm64. The point is a reproducible, identical SQLite engine across machines.
+#
+# Triggers:
+#   * push a `sqlite-<ver>` tag  -> build + attach the wheels to that Release.
+#   * workflow_dispatch          -> build (+ attach to `sqlite-<SQLITE_VERSION>`
+#                                   only when `publish` is checked); otherwise
+#                                   just leave the wheels as run artifacts.
+name: Build wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Attach the built wheels to the sqlite-<version> Release"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "sqlite-*"
+
+permissions:
+  contents: read
+
+env:
+  # The pin. Bumping SQLite = update these four + retag; the wheel is
+  # reproducible from them. The .zip SHA256 is verified before we build.
+  SQLITE_VERSION: "3.53.3"
+  SQLITE_AMALGAMATION_URL: "https://www.sqlite.org/2026/sqlite-amalgamation-3530300.zip"
+  SQLITE_AMALGAMATION_SHA256: "646421e12aac110282ef8cc68f1a62d4bb15fc7b8f09da0b53e29ee690500431"
+  PYSQLITE3_VERSION: "0.6.0"
+
+jobs:
+  build:
+    name: Build cp314 wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest = x86_64 (manylinux via cibuildwheel container);
+        # macos-14 = Apple Silicon (arm64), native.
+        os: [ubuntu-latest, macos-14]
+    steps:
+      - name: Fetch pysqlite3 source + inject the pinned SQLite amalgamation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pip
+          # pysqlite3 is CPython's _sqlite3 DB-API module repackaged; its setup.py
+          # auto-statically-links a sqlite3.c/.h dropped into the source root.
+          python3 -m pip download "pysqlite3==${PYSQLITE3_VERSION}" \
+            --no-binary :all: --no-deps -d src_dl
+          tar xzf src_dl/pysqlite3-*.tar.gz
+          mv "pysqlite3-${PYSQLITE3_VERSION}" pysqlite3-src
+
+          curl -fsSL "${SQLITE_AMALGAMATION_URL}" -o amalgamation.zip
+          echo "${SQLITE_AMALGAMATION_SHA256}  amalgamation.zip" | shasum -a 256 -c -
+          unzip -q amalgamation.zip
+          cp sqlite-amalgamation-*/sqlite3.c sqlite-amalgamation-*/sqlite3.h pysqlite3-src/
+          # Guard: the amalgamation is the version we think it is.
+          grep 'define SQLITE_VERSION' pysqlite3-src/sqlite3.h | grep -q "\"${SQLITE_VERSION}\""
+
+          # Compile OUT loadable extensions (smaller attack surface; most callers
+          # don't load any). Flip the one enable macro pysqlite3 sets to its OMIT
+          # counterpart, deterministically.
+          sed -i.bak "s/('SQLITE_ENABLE_LOAD_EXTENSION', 1)/('SQLITE_OMIT_LOAD_EXTENSION', 1)/" \
+            pysqlite3-src/setup.py
+          grep -q "SQLITE_OMIT_LOAD_EXTENSION" pysqlite3-src/setup.py
+          rm -f pysqlite3-src/setup.py.bak
+
+      # cibuildwheel: builds a proper manylinux wheel (container + auditwheel) on
+      # Linux and a native macosx_arm64 wheel on macOS, running the test command
+      # in the wheel's target env. The pin must be a cibuildwheel release that
+      # builds CPython 3.14 — bump this tag if the action fails to resolve or
+      # reports "no builds selected" for cp314.
+      - uses: pypa/cibuildwheel@v3
+        with:
+          package-dir: pysqlite3-src
+          output-dir: wheelhouse
+        env:
+          CIBW_BUILD: "cp314-*"
+          CIBW_SKIP: "*-musllinux*"
+          CIBW_ARCHS_LINUX: "x86_64"
+          CIBW_ARCHS_MACOS: "arm64"
+          # Broadest glibc compat: manylinux_2_17 tag.
+          CIBW_MANYLINUX_X86_64_IMAGE: "manylinux2014"
+          # The wheel MUST bundle exactly the pinned SQLite — verified in the
+          # wheel's own target environment.
+          CIBW_TEST_COMMAND: >-
+            python -c "import pysqlite3.dbapi2 as d; assert d.sqlite_version ==
+            '${{ env.SQLITE_VERSION }}', d.sqlite_version; print('OK sqlite', d.sqlite_version)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Attach wheels to the GitHub Release
+    needs: build
+    if: ${{ github.ref_type == 'tag' || inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: wheelhouse
+
+      - name: Create/update the Release and upload the wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="sqlite-${SQLITE_VERSION}"
+          fi
+          echo "Releasing to tag: ${TAG}"
+          ls -la wheelhouse
+          test -n "$(ls wheelhouse/*.whl 2>/dev/null)"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "SQLite ${SQLITE_VERSION}" \
+              --notes "cp314 \`pysqlite3\` ${PYSQLITE3_VERSION} wheels statically linked against SQLite ${SQLITE_VERSION} (manylinux_2_17_x86_64 + macosx_11_0_arm64), load_extension compiled off."
+          fi
+          gh release upload "$TAG" wheelhouse/*.whl --repo "$GITHUB_REPOSITORY" --clobber
